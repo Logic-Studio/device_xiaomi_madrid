@@ -1,0 +1,4 @@
+*.cpio
+*.img
+*.zip
+__pycache__/
