@@ -59,3 +59,17 @@ python tools/test_rear.py ../skyward-upstream
 git apply --check ../device_xiaomi_madrid/patches/skyward-madrid.patch
 git apply ../device_xiaomi_madrid/patches/skyward-madrid.patch
 ```
+
+## Beta 1 双屏诊断程序
+
+[独立入口](beta/madrid-beta.rs)仅用于 31 版离线镜像实验。保留完整 Skyward 的原始构建入口。应用上面的背屏补丁后，可以在独立的 Skyward 副本根目录中编译诊断程序。需要上游指定的 Rust、cargo-ndk 与 NDK r29。
+
+```sh
+mkdir -p crates/skyward/src/bin
+cp ../device_xiaomi_madrid/beta/madrid-beta.rs crates/skyward/src/bin/madrid-beta.rs
+cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --bin madrid-beta
+```
+
+诊断程序显示主屏触点、背屏电量和启动后经过的分秒。空闲 60 秒后尝试关闭两块屏幕，接收输入后尝试恢复。它只使用已有输入设备，不主动加载触控模块，设备缺失时可能无法通过触摸唤醒。
+
+此入口不分派原厂恢复命令，不处理或清除 misc 请求，不启用 Skyward 的安装、重置、解密、自动挂载、时钟校准或 USB 服务。归档保留原厂 init 和属性，替换 system/bin/recovery 并加入配置与字体。原厂服务和驱动的行为未在真机验证，未排除重复进入 Recovery、跨版本不兼容或对 persist 的间接写入风险。仅限离线检查，禁止刷写和启动。
