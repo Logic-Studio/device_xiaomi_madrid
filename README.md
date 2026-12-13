@@ -35,3 +35,27 @@ python tools/stock.py ../madrid-ota_full-OS4.0.31.0.XEOCNXM-user-17.0-f68143ee30
 [Skyward 参考版本](https://github.com/kirklin/skyward/tree/99785c206255ca791ecbda7babbb6be8f42b0d2b) 的 [stock 命令](https://github.com/kirklin/skyward/blob/99785c206255ca791ecbda7babbb6be8f42b0d2b/crates/skyward-pack/src/main.rs#L198-L222) 要求独立 recovery 分区，因此配置有意省略 `[stock]`。后续需适配 vendor_boot v4 的片段打包，离线验证其余片段、DTB、bootconfig、分区容量和签名，并审查安装与更新路径。
 
 当前配置不请求额外挂载、sysfs 写入或厂商脚本。上游[时钟代码](https://github.com/kirklin/skyward/blob/99785c206255ca791ecbda7babbb6be8f42b0d2b/crates/skyward-sys/src/clock.rs)仍会独立访问 persist，空挂载列表不能保证完全隔离。未确认启动安全及 persist 零写入前，只做离线分析。解密、无线网络、振动和系统更新均未验证。
+
+## 背屏状态页（实验性）
+
+[Skyward 补丁](patches/skyward-madrid.patch)针对上面固定的上游版本，沿用 Skyward 的 AGPL-3.0-or-later 许可。仅放入设备 TOML 不会启用背屏。补丁只在设备代号为 madrid 时选择两个 DSI 输出。以下数据来自 36 版系统的 DRM、SurfaceFlinger 和 InputReader 只读查询，尚未在 31 版 Recovery 中确认。
+
+| 屏幕 | DRM 模式 | Android 逻辑尺寸 | 端口 | 触控设备 |
+| --- | --- | --- | --- | --- |
+| 正屏 | DSI-1 1208×2624 | 1208×2624 | 147 | Xiaomi_Touch_Input_0 |
+| 背屏 | DSI-2 596×976 | 976×596，顺时针 90° | 148 | Xiaomi_Touch_Input_1 |
+
+背屏只显示 Skyward、时间和可用的电量，充电或充满时显示加号。它随正屏熄灭，唤醒后重新绘制。背屏不接收恢复操作，不复制正屏上的解密输入、文件列表或终端内容。无法取得独立显示资源时保留正屏。未写入背光节点，实际亮度、驱动兼容性和休眠唤醒仍需验证。
+
+在设备树根目录执行以下离线检查，需要 Git、Python、Rust 1.100.0 和包含固定提交的 Skyward 仓库。脚本在临时目录应用补丁，提取实际 Rust 函数验证旋转和输入路由，不修改上游工作区。
+
+```sh
+python tools/test_rear.py ../skyward-upstream
+```
+
+若要在独立的 Skyward 源码副本中集成，先确认 HEAD 为上述固定提交，再在该副本根目录执行以下命令。这里假设两个仓库目录同级。下列步骤仅修改主机源码，不能生成可用镜像。
+
+```sh
+git apply --check ../device_xiaomi_madrid/patches/skyward-madrid.patch
+git apply ../device_xiaomi_madrid/patches/skyward-madrid.patch
+```

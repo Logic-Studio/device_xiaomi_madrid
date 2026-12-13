@@ -1,0 +1,336 @@
+diff --git a/crates/skyward-ui/src/surface.rs b/crates/skyward-ui/src/surface.rs
+--- a/crates/skyward-ui/src/surface.rs
++++ b/crates/skyward-ui/src/surface.rs
+@@ -478,6 +478,7 @@
+     }
+ 
+     pub struct KmsSurface {
++        rear: bool,
+         card: Card,
+         bufs: [Buf; 3],
+         /// The buffer the next frame goes into.
+@@ -516,13 +517,32 @@
+ 
+     impl KmsSurface {
+         pub fn open(path: &str) -> Result<Self> {
+-            let card = open_card(path)?;
++            Self::open_panel(open_card(path)?, None, None)
++        }
++
++        pub fn open_madrid_front(path: &str) -> Result<Self> {
++            Self::open_panel(open_card(path)?, Some((1, (1208, 2624))), None)
++        }
++
++        pub fn open_madrid_rear(&self) -> Result<Self> {
++            // A second open would not share the DRM master.
++            Self::open_panel(Card(self.card.0.try_clone()?), Some((2, (596, 976))), Some(self.crtc))
++        }
++
++        fn open_panel(card: Card, target: Option<(u32, (u16, u16))>, reserved: Option<drm::control::crtc::Handle>) -> Result<Self> {
++            let rear = reserved.is_some();
+             let res = card.resource_handles().context("read KMS resources")?;
+ 
+             let mut panel = None;
+             for &h in res.connectors() {
+                 let info = card.get_connector(h, true).context("read connector")?;
+                 if is_panel(info.interface()) && info.state() == connector::State::Connected {
++                    if let Some((id, size)) = target
++                        && (info.interface() != connector::Interface::DSI || info.interface_id() != id
++                            || !info.modes().iter().any(|m| m.size() == size && m.mode_type().contains(ModeTypeFlags::PREFERRED)))
++                    {
++                        continue;
++                    }
+                     panel = Some(info);
+                     break;
+                 }
+@@ -551,13 +571,20 @@
+                 Some(e) => card.get_encoder(e).context("read encoder")?.crtc(),
+                 None => None,
+             };
+-            let crtc = match current {
++            let mut busy = Vec::new();
++            if target.is_some() {
++                for &other in res.connectors().iter().filter(|&&h| h != conn.handle()) {
++                    busy.push(Props::read(&card, other)?.value("CRTC_ID")?);
++                }
++            }
++            let available = |c: drm::control::crtc::Handle| Some(c) != reserved && !busy.contains(&u64::from(u32::from(c)));
++            let crtc = match current.filter(|&c| available(c)) {
+                 Some(c) => c,
+                 None => {
+                     let mut found = None;
+                     for &e in conn.encoders() {
+                         let enc = card.get_encoder(e).context("read encoder")?;
+-                        if let Some(&c) = res.filter_crtcs(enc.possible_crtcs()).first() {
++                        if let Some(c) = res.filter_crtcs(enc.possible_crtcs()).into_iter().find(|&c| available(c)) {
+                             found = Some(c);
+                             break;
+                         }
+@@ -599,6 +626,9 @@
+                 if on_crtc {
+                     attached.push(p);
+                 }
++                if target.is_some() && info.crtc().is_some() && !on_crtc {
++                    continue;
++                }
+                 if props.value("type")? == PlaneType::Primary as u64 && res.filter_crtcs(info.possible_crtcs()).contains(&crtc) {
+                     candidates.push((p, info.formats().to_vec(), props, on_crtc));
+                 }
+@@ -639,6 +669,9 @@
+             for &other in res.connectors().iter().filter(|&&c| c != conn.handle()) {
+                 let props = Props::read(&card, other)?;
+                 if props.value("CRTC_ID")? == crtc_id {
++                    if rear {
++                        return Err(anyhow!("rear CRTC is in use"));
++                    }
+                     req.add_property(other, props.handle("CRTC_ID")?, property::Value::CRTC(None));
+                 }
+             }
+@@ -708,8 +741,12 @@
+             }
+             // The panel comes up in its preferred mode, then switches to the
+             // fastest, as `to_fastest` says why.
+-            commit(&card, req, AtomicCommitFlags::ALLOW_MODESET).context("set the panel mode")?;
+-            let fastest = (mode.vrefresh() != preferred.vrefresh()).then_some(blob);
++            if rear {
++                card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req).context("set rear mode")?;
++            } else {
++                commit(&card, req, AtomicCommitFlags::ALLOW_MODESET).context("set the panel mode")?;
++            }
++            let fastest = (!rear && mode.vrefresh() != preferred.vrefresh()).then_some(blob);
+ 
+             let ids: Vec<u32> = planes.iter().map(|p| u32::from(p.0)).collect();
+             let summary = format!(
+@@ -729,6 +766,7 @@
+             };
+             let conn = conn.handle();
+             let s = KmsSurface {
++                rear,
+                 card,
+                 bufs,
+                 back: 1,
+@@ -897,12 +935,15 @@
+                 flags |= AtomicCommitFlags::ALLOW_MODESET;
+             }
+             self.settle()?;
++            if self.rear {
++                flags.remove(AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT);
++            }
+             self.card.atomic_commit(flags, req).context(if self.power == Power::On { "flip" } else { "turn the display on" })?;
+             if self.power == Power::Off {
+                 self.slow = self.fastest.is_some();
+             }
+             self.power = Power::On;
+-            self.flipping = true;
++            self.flipping = !self.rear;
+             self.back = (self.back + 1) % self.bufs.len();
+             Ok(())
+         }
+diff --git a/crates/skyward/src/input.rs b/crates/skyward/src/input.rs
+--- a/crates/skyward/src/input.rs
++++ b/crates/skyward/src/input.rs
+@@ -171,12 +171,17 @@
+     seen: HashSet<PathBuf>,
+     /// What the touchscreen is told each time its panel is taken in.
+     touch_writes: Vec<Write>,
++    madrid: bool,
+     w: f32,
+     h: f32,
+ }
+ 
++fn madrid_input(name: Option<&str>, touchscreen: bool) -> bool {
++    name != Some("Xiaomi_Touch_Input_1") && (!touchscreen || name == Some("Xiaomi_Touch_Input_0"))
++}
++
+ impl Inputs {
+-    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>) -> Result<Self> {
++    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>, madrid: bool) -> Result<Self> {
+         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+         if fd < 0 {
+             return Err(io::Error::last_os_error()).context("create inotify instance");
+@@ -197,6 +202,7 @@
+             buttons: Vec::new(),
+             seen: HashSet::new(),
+             touch_writes,
++            madrid,
+             w: w as f32,
+             h: h as f32,
+         };
+@@ -222,6 +228,10 @@
+                 .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X) && a.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y));
+             let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
+             eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
++            // Do not route DSI-2 touches (or its key events) to recovery.
++            if self.madrid && !madrid_input(dev.name(), direct && mt) {
++                continue;
++            }
+             if direct && mt && self.panel.is_none() {
+                 self.wakeful.add(dev.as_raw_fd())?;
+                 self.panel = Some(Panel::new(path, dev)?);
+diff --git a/crates/skyward/src/main.rs b/crates/skyward/src/main.rs
+--- a/crates/skyward/src/main.rs
++++ b/crates/skyward/src/main.rs
+@@ -39,6 +39,8 @@
+ mod settings;
+ #[cfg(target_os = "android")]
+ mod systems;
++#[cfg(target_os = "android")]
++mod madrid_rear;
+ #[cfg(target_os = "android")]
+ mod ui;
+ #[cfg(target_os = "android")]
+diff --git a/crates/skyward/src/ui.rs b/crates/skyward/src/ui.rs
+--- a/crates/skyward/src/ui.rs
++++ b/crates/skyward/src/ui.rs
+@@ -1285,6 +1285,7 @@
+     unread: Untaken,
+     fonts: Fonts,
+     surface: KmsSurface,
++    rear: Option<crate::madrid_rear::Rear>,
+     /// The frame last drawn.
+     screen: Canvas,
+     inputs: Inputs,
+@@ -1425,7 +1426,12 @@
+             skyward_info::DeviceInfo::of_config(cfg, battery)
+         });
+         let fonts = Fonts::load(font, 0, mono)?;
+-        let mut surface = KmsSurface::open("/dev/dri/card0")?;
++        let madrid = cfg.device.codename == "madrid";
++        let mut surface = if madrid {
++            KmsSurface::open_madrid_front("/dev/dri/card0")?
++        } else {
++            KmsSurface::open("/dev/dri/card0")?
++        };
+         let (w, h) = surface.size();
+         // A touch controller that follows the panel wakes as the panel goes
+         // from rest to running, and at no other time. The recovery service
+@@ -1439,7 +1445,8 @@
+             surface.settle()?;
+         }
+         eprintln!("display {}", surface.describe());
+-        let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
++        let inputs = Inputs::open(w, h, cfg.touch.writes.clone(), madrid)?;
++        let rear = if madrid { crate::madrid_rear::Rear::open(&surface) } else { None };
+         let started = Instant::now();
+         let control = Control::open()?;
+         let haptics = match cfg.haptics.as_ref().map(Haptics::open).transpose() {
+@@ -1604,6 +1611,7 @@
+             unread,
+             fonts,
+             surface,
++            rear,
+             screen,
+             inputs,
+             started,
+@@ -2001,6 +2009,14 @@
+             self.surface.turn_off()?;
+             self.rested_at = None;
+         }
++        if let Some(rear) = &mut self.rear {
++            let battery = self.info.battery.as_ref().map(|b| (b.level, b.charging()));
++            if let Err(e) = rear.update(&mut self.surface, panel.is_some(), &self.shown_clock, battery, &self.fonts) {
++                eprintln!("madrid: disabling rear status: {e:#}");
++                rear.stop();
++                self.rear = None;
++            }
++        }
+         Ok((panel.is_some(), shown))
+     }
+ 
+diff --git a/crates/skyward/src/madrid_rear.rs b/crates/skyward/src/madrid_rear.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/skyward/src/madrid_rear.rs
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++//! Madrid DSI-2 is a status display. Never pass it the main canvas.
++use anyhow::Result;
++use skyward_ui::{Canvas, Fonts, Rgba, Surface, surface::kms::KmsSurface};
++
++pub struct Rear {
++    surface: KmsSurface,
++    last: Option<(String, Option<(u8, bool)>)>,
++}
++
++impl Rear {
++    pub fn open(front: &KmsSurface) -> Option<Self> {
++        match front.open_madrid_rear() {
++            Ok(surface) => Some(Self { surface, last: None }),
++            Err(e) => {
++                eprintln!("madrid: rear display unavailable: {e:#}");
++                None
++            }
++        }
++    }
++
++    pub fn update(&mut self, front: &mut KmsSurface, awake: bool, clock: &str,
++                  battery: Option<(u8, bool)>, fonts: &Fonts) -> Result<()> {
++        if !awake {
++            if !self.surface.is_off() {
++                self.surface.turn_off()?;
++                self.last = None;
++            }
++            return Ok(());
++        }
++        if self.last.as_ref().is_some_and(|(t, b)| t == clock && *b == battery) {
++            return Ok(());
++        }
++        // Both CRTCs use one DRM file. Drain the main flip before committing
++        // the rear frame, which uses a blocking commit without a flip event.
++        front.settle()?;
++        let mut page = Canvas::new(976, 596);
++        page.clear(Rgba::rgb(0, 0, 0));
++        let mint = Rgba::rgb(112, 235, 204);
++        let white = Rgba::rgb(239, 245, 250);
++        page.text_center(&fonts.heading, "Skyward", 488., 99., 52., mint);
++        page.text_center(&fonts.display, clock, 488., 269., 182., white);
++        if let Some((level, charging)) = battery {
++            let level = level.min(100);
++            let label = if charging { format!("+ {level}%") } else { format!("{level}%") };
++            let color = if level < 16 && !charging { Rgba::rgb(255, 147, 110) } else { mint };
++            page.text_center(&fonts.strong, &label, 488., 423., 58., color);
++            page.fill_round_rect(268., 486., 440., 16., 8., Rgba::rgb(44, 50, 56));
++            if level > 0 {
++                let width = 4.4 * level as f32;
++                page.fill_round_rect(268., 486., width, 16., 8_f32.min(width / 2.), color);
++            }
++        }
++        let mut scan = Canvas::new(596, 976);
++        rotate(&page.data, &mut scan.data, 976, 596);
++        self.surface.present(&scan)?;
++        self.last = Some((clock.to_owned(), battery));
++        Ok(())
++    }
++
++    pub fn stop(&mut self) {
++        if let Err(e) = self.surface.turn_off() {
++            eprintln!("madrid: rear display power down failed: {e:#}");
++        }
++    }
++}
++
++// SurfaceFlinger reports ROTATION_90 for the 596 x 976 framebuffer.
++fn rotate(src: &[u8], dst: &mut [u8], width: usize, height: usize) {
++    for y in 0..height {
++        for x in 0..width {
++            let from = (y * width + x) * 4;
++            let to = (x * height + height - 1 - y) * 4;
++            dst[to..to + 4].copy_from_slice(&src[from..from + 4]);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn clockwise_preserves_channels() {
++        let src: Vec<u8> = (0..24).collect();
++        let mut dst = [0; 24];
++        rotate(&src, &mut dst, 3, 2);
++        let expected: Vec<u8> = [3, 0, 4, 1, 5, 2].into_iter()
++            .flat_map(|i| i * 4..i * 4 + 4).collect();
++        assert_eq!(dst.as_slice(), expected.as_slice());
++    }
++}
