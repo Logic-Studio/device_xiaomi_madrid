@@ -34,7 +34,7 @@ python tools/stock.py ../madrid-ota_full-OS4.0.31.0.XEOCNXM-user-17.0-f68143ee30
 
 [Skyward 参考版本](https://github.com/kirklin/skyward/tree/99785c206255ca791ecbda7babbb6be8f42b0d2b) 的 [stock 命令](https://github.com/kirklin/skyward/blob/99785c206255ca791ecbda7babbb6be8f42b0d2b/crates/skyward-pack/src/main.rs#L198-L222) 要求独立 recovery 分区，因此配置有意省略 `[stock]`。后续需适配 vendor_boot v4 的片段打包，离线验证其余片段、DTB、bootconfig、分区容量和签名，并审查安装与更新路径。
 
-当前配置不请求额外挂载、sysfs 写入或厂商脚本。上游[时钟代码](https://github.com/kirklin/skyward/blob/99785c206255ca791ecbda7babbb6be8f42b0d2b/crates/skyward-sys/src/clock.rs)仍会独立访问 persist，空挂载列表不能保证完全隔离。未确认启动安全及 persist 零写入前，只做离线分析。解密、无线网络、振动和系统更新均未验证。
+设备 TOML 不请求额外挂载、通用 sysfs 写入或厂商脚本。完整界面的主屏模式请求见下文。上游[时钟代码](https://github.com/kirklin/skyward/blob/99785c206255ca791ecbda7babbb6be8f42b0d2b/crates/skyward-sys/src/clock.rs)仍会独立访问 persist，空挂载列表不能保证完全隔离。未确认启动安全及 persist 零写入前，只做离线分析。解密、无线网络、振动和系统更新均未验证。
 
 ## 背屏状态页（实验性）
 
@@ -59,3 +59,17 @@ python tools/test_rear.py ../skyward-upstream
 git apply --check ../device_xiaomi_madrid/patches/skyward-madrid.patch
 git apply ../device_xiaomi_madrid/patches/skyward-madrid.patch
 ```
+
+## 完整界面触控排查（Touch01，离线候选）
+
+31 版 vendor_dlkm 中的 xiaomi_touch 驱动通过 enable_touch_raw 接收十进制整数，处理函数选择触控 ID 0。两个 Goodix 模块都有原始采样处理函数。是否处于原始采样模式、控制器是否已注册和固件是否成功加载，仍需 Recovery 日志确认。
+
+完整 UI 的 Madrid 补丁只接受主屏 Xiaomi_Touch_Input_0 的多点输入，即使驱动未设置 DIRECT 标志。背屏设备仍被排除。主屏已打开且亮屏时，补丁向 /sys/class/touch/touch_dev/enable_touch_raw 请求模式 0。请求由 UI 轮询触发，初次及约 1 秒、3 秒各一次，收到触控报告即停止。熄屏或重新绑定设备后重置。请求失败不会终止界面。该逻辑独立于 TOML 的通用 writes 列表，也不从 Beta 1 诊断入口调用。
+
+日志中可查找以下信息。
+
+- no touch panel came up 表示未绑定输入设备，优先检查 vendor_dlkm、模块加载错误和设备权限。
+- madrid: main touch coordinate request 表示主屏设备已绑定。Ok 只表示内核接受了写入，不能证明控制器已就绪。
+- madrid: main touch reports received 表示输入层收到了触控报告，不记录坐标。此时若页面仍无响应，需继续检查事件分派。
+
+完整 Recovery 仍可处理 misc 自动任务并访问 persist。仅用于离线验证，不能据此判断启动安全或确认触控恢复。
