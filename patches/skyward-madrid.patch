@@ -129,7 +129,12 @@ diff --git a/crates/skyward-ui/src/surface.rs b/crates/skyward-ui/src/surface.rs
 diff --git a/crates/skyward/src/input.rs b/crates/skyward/src/input.rs
 --- a/crates/skyward/src/input.rs
 +++ b/crates/skyward/src/input.rs
-@@ -171,12 +171,17 @@
+@@ -167,16 +167,43 @@
+     /// the phone awake until it is read.
+     wakeful: Wakeful,
+     panel: Option<Panel>,
++    coordinates: CoordinateRequest,
+     buttons: Vec<(PathBuf, RawDevice)>,
      seen: HashSet<PathBuf>,
      /// What the touchscreen is told each time its panel is taken in.
      touch_writes: Vec<Write>,
@@ -142,13 +147,38 @@ diff --git a/crates/skyward/src/input.rs b/crates/skyward/src/input.rs
 +    name != Some("Xiaomi_Touch_Input_1") && (!touchscreen || name == Some("Xiaomi_Touch_Input_0"))
 +}
 +
++#[derive(Default)]
++struct CoordinateRequest {
++    started: Option<std::time::Instant>,
++    attempts: usize,
++    received: bool,
++}
++
++impl CoordinateRequest {
++    // Input registration can precede the Goodix callback. The Xiaomi
++    // attribute can acknowledge a request even before that callback exists.
++    fn due(&mut self, now: std::time::Instant) -> bool {
++        let start = *self.started.get_or_insert(now);
++        let Some(&delay) = [0, 1000, 3000].get(self.attempts) else { return false };
++        if self.received || now.duration_since(start).as_millis() < delay {
++            return false;
++        }
++        self.attempts += 1;
++        true
++    }
++}
++
  impl Inputs {
 -    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>) -> Result<Self> {
 +    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>, madrid: bool) -> Result<Self> {
          let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
          if fd < 0 {
              return Err(io::Error::last_os_error()).context("create inotify instance");
-@@ -197,6 +202,7 @@
+@@ -194,9 +221,11 @@
+             watch,
+             wakeful,
+             panel: None,
++            coordinates: CoordinateRequest::default(),
              buttons: Vec::new(),
              seen: HashSet::new(),
              touch_writes,
@@ -156,7 +186,7 @@ diff --git a/crates/skyward/src/input.rs b/crates/skyward/src/input.rs
              w: w as f32,
              h: h as f32,
          };
-@@ -222,6 +228,10 @@
+@@ -222,9 +251,15 @@
                  .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X) && a.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y));
              let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
              eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
@@ -164,9 +194,53 @@ diff --git a/crates/skyward/src/input.rs b/crates/skyward/src/input.rs
 +            if self.madrid && !madrid_input(dev.name(), direct && mt) {
 +                continue;
 +            }
++            let direct = direct || (self.madrid && dev.name() == Some("Xiaomi_Touch_Input_0"));
              if direct && mt && self.panel.is_none() {
                  self.wakeful.add(dev.as_raw_fd())?;
                  self.panel = Some(Panel::new(path, dev)?);
++                self.coordinates = CoordinateRequest::default();
+                 for w in &self.touch_writes {
+                     fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+                     skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
+@@ -255,6 +290,27 @@
+                 _ => return Err(err).context("read /dev/input changes"),
+             }
+         }
++    }
++
++    // Called by the full UI only, never by the diagnostic binary.
++    pub fn request_coordinates(&mut self, awake: bool) {
++        if !self.madrid || self.panel.is_none() {
++            return;
++        }
++        if !awake {
++            self.coordinates = CoordinateRequest::default();
++            return;
++        }
++        if !self.coordinates.due(std::time::Instant::now()) {
++            return;
++        }
++        // This sysfs handler selects touch id 0 on Madrid. Do not create
++        // a regular file if the attribute is missing, or fail UI startup.
++        const MODE: &str = "/sys/class/touch/touch_dev/enable_touch_raw";
++        use std::io::Write as _;
++        let result = fs::OpenOptions::new().write(true).open(MODE)
++            .and_then(|mut attr| attr.write_all(b"0"));
++        let _ = skyward_sys::kmsg(&format!("madrid: main touch coordinate request {}: {result:?}", self.coordinates.attempts));
+     }
+ 
+     /// Whether a touch panel has come up.
+@@ -286,6 +342,10 @@
+                 }
+                 Err(e) => return Err(e).context("read touch events"),
+             }
++        }
++        if self.madrid && !self.coordinates.received && !out.is_empty() {
++            self.coordinates.received = true;
++            let _ = skyward_sys::kmsg("madrid: main touch reports received");
+         }
+         let mut removed = Vec::new();
+         for (i, (path, b)) in self.buttons.iter_mut().enumerate() {
 diff --git a/crates/skyward/src/main.rs b/crates/skyward/src/main.rs
 --- a/crates/skyward/src/main.rs
 +++ b/crates/skyward/src/main.rs
@@ -222,10 +296,11 @@ diff --git a/crates/skyward/src/ui.rs b/crates/skyward/src/ui.rs
              screen,
              inputs,
              started,
-@@ -2001,6 +2009,14 @@
+@@ -2001,6 +2009,15 @@
              self.surface.turn_off()?;
              self.rested_at = None;
          }
++        self.inputs.request_coordinates(panel.is_some());
 +        if let Some(rear) = &mut self.rear {
 +            let battery = self.info.battery.as_ref().map(|b| (b.level, b.charging()));
 +            if let Err(e) = rear.update(&mut self.surface, panel.is_some(), &self.shown_clock, battery, &self.fonts) {

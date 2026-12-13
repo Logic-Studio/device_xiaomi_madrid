@@ -10,6 +10,30 @@ PATCH = Path(__file__).resolve().parents[1] / "patches/skyward-madrid.patch"
 
 TESTS = """
 #[test]
+fn bounded_coordinate_requests() {
+    let now = std::time::Instant::now();
+    let at = |ms| now + std::time::Duration::from_millis(ms);
+    let mut mode = CoordinateRequest::default();
+    assert!(mode.due(now));
+    assert!(!mode.due(at(999)));
+    assert!(mode.due(at(1000)));
+    assert!(!mode.due(at(2999)));
+    assert!(mode.due(at(3000)));
+    assert!(!mode.due(at(10000)));
+}
+
+#[test]
+fn reports_cancel_requests_until_wake() {
+    let now = std::time::Instant::now();
+    let mut mode = CoordinateRequest::default();
+    assert!(mode.due(now));
+    mode.received = true;
+    assert!(!mode.due(now + std::time::Duration::from_secs(5)));
+    mode = CoordinateRequest::default();
+    assert!(mode.due(now));
+}
+
+#[test]
 fn input_routing() {
     assert!(madrid_input(Some("Xiaomi_Touch_Input_0"), true));
     assert!(!madrid_input(Some("Xiaomi_Touch_Input_1"), true));
